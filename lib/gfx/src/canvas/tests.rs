@@ -322,6 +322,167 @@ fn a_rounded_pane_split_around_its_corners_draws_the_same_pixels() {
 	}
 }
 
+/// A long pane scrolled under rounded clips, blurred and faded out at its
+/// bottom (a chat's transcript behind its composer), copies the rows its mask
+/// keeps and draws the same pixels as with the mask shaded in every one, also
+/// where only what changed is redrawn. A mask or transform that splitting
+/// would shift is shaded whole.
+#[test]
+fn a_pane_fading_out_shades_its_mask_in_the_fading_rows_only() {
+	use crate::{FillRule, Mask, PathBuilder, plan::WHOLE_RASTERS};
+
+	let gpu = test_gpu::device().unwrap();
+	let id = FragmentId::next();
+	// The second version changes only around where the chat's fade starts,
+	// scrolled to 1500.
+	let [pane, edited] = [1, 2].map(|version| {
+		let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		fill(&mut scene, Rect::new(0.0, 0.0, 400.0, 3000.0), Rgba::new(0.07, 0.09, 0.12, 0.8));
+		for i in 0..300 {
+			let (x, y) = (7.3 * (i % 42) as f32, 10.0 * i as f32);
+			let color = Rgba::new(0.9, 0.003 * i as f32, 0.3, 0.7);
+			fill(&mut scene, Rect::new(x, y, 93.5, 6.4), color);
+		}
+		if version == 2 {
+			fill(&mut scene, Rect::new(180.0, 1825.0, 40.0, 25.0), Rgba::WHITE);
+		}
+		let size = Size::new(400.0, 3000.0);
+		Arc::new(Fragment { id, version, size, origin: Vec2::ZERO, scene })
+	});
+	let mut triangle = PathBuilder::new();
+	triangle.move_to(Vec2::new(30.0, 30.0));
+	triangle.line_to(Vec2::new(410.0, 410.0));
+	triangle.line_to(Vec2::new(30.0, 410.0));
+	triangle.close();
+	let triangle = triangle.finish().unwrap();
+	let kind = band_blur();
+	let scene = |pane: &Arc<Fragment>, at: f32, scroll: f32, turn: f32, cut: bool, mask: &Mask| {
+		let place = Rect::new(at, at, 400.0, 420.0);
+		let band = Rect::new(at, at + 370.0, 400.0, 30.0);
+		let params = vec![[0.0, 370.0, 400.0, 30.0], [0.0; 4], [band.x, band.y, band.w, band.h]];
+		let mut layer = Layer::new(place);
+		layer.opacity = 0.9;
+		layer.transform = Mat4::from_rotation_z(turn);
+		layer.mask = Some(mask.clone());
+		layer.filters.push(crate::Filter::Custom {
+			kind,
+			params: params.into(),
+			aux: None,
+			shape: None,
+		});
+		let mut scene = Scene::new(stencil_color::Rgba8::TRANSPARENT);
+		fill(&mut scene, Rect::new(0.0, 0.0, 720.0, 300.0), Rgba::new(0.4, 0.2, 0.1, 1.0));
+		if cut {
+			scene.push_path_clip(&triangle, FillRule::NonZero, stencil_math::Affine2::IDENTITY);
+		} else {
+			scene.push_clip(place, Radii::all(17.0));
+		}
+		scene.push_layer(layer);
+		scene.fragment(Rect::new(at, at - scroll, 400.0, 3000.0), pane);
+		scene.pop_layer();
+		scene.pop_clip();
+		scene
+	};
+	// Whether most of the pane is copied, after checking the frames of a
+	// scroll and an edit against the mask shaded whole.
+	let copies = |mask: &Mask,
+	              scale: f32,
+	              at: f32,
+	              antialias: bool,
+	              msaa: u32,
+	              turn: f32,
+	              cut: bool| {
+		let case = format!(
+			"{mask:?} at {at} x{scale}, antialias {antialias}, msaa {msaa}, {turn}, cut {cut}"
+		);
+		let side = (720.0 * scale) as u32;
+		let options = RenderOptions { antialias, msaa, ..Default::default() };
+		let [mut split, mut whole] = [Renderer::new(&gpu), Renderer::new(&gpu)];
+		split.set_options(&gpu, &options);
+		whole.set_options(&gpu, &options);
+		let mut copied = 0.0_f32;
+		let frames = [(&pane, 900.0), (&pane, 930.0), (&pane, 1500.0), (&edited, 1500.0)];
+		// Redrawn in part under MSAA, two frames of one plan differ already.
+		let checked = if msaa == 1 { frames.len() } else { 1 };
+		for (i, (pane, scroll)) in frames.into_iter().take(checked).enumerate() {
+			let scene = scene(pane, at, scroll, turn, cut, mask);
+			let draw = |renderer: &mut Renderer| {
+				renderer.render_offscreen(&gpu, &scene, &mut NoGlyphs, side, side, scale, Rgba::BLACK);
+				renderer.offscreen_texels(&gpu)
+			};
+			let a = draw(&mut split);
+			WHOLE_RASTERS.set(true);
+			let b = draw(&mut whole);
+			WHOLE_RASTERS.set(false);
+			let off = a
+				.iter()
+				.zip(&b)
+				.filter(|(a, b)| a.abs_diff(**b) > 1)
+				.count();
+			assert_eq!((a.len(), off), (b.len(), 0), "{case}, frame {i}");
+			if i == 0 {
+				let draws = split.root.bufs.ops.iter().flat_map(|op| match op {
+					Op::Pass { draws, .. } => &draws[..],
+					_ => &[],
+				});
+				copied = draws
+					.filter(|d| d.pipe == Pipe::CompBlit && d.tex == Tex::Fragment(id))
+					.map(|d| d.bounds.w * d.bounds.h)
+					.sum();
+			} else {
+				let redrawn = split
+					.root
+					.damage
+					.redraw
+					.as_ref()
+					.map_or(u32::MAX, |rects| rects.iter().map(|r| r[2] * r[3]).sum());
+				assert!((1..side * side).contains(&redrawn), "{case}, frame {i}: {redrawn} px redrawn");
+			}
+		}
+		copied > 0.6 * 400.0 * 420.0
+	};
+	let linear = |start: [f32; 2], end: [f32; 2], stops: &[(f32, f32)]| Mask::Linear {
+		start:     start.into(),
+		end:       end.into(),
+		stops:     stops.to_vec(),
+		repeating: false,
+	};
+	let fade = [(0.803, 1.0), (0.87, 0.6), (0.95, 0.2), (1.0, 0.0), (1.0, 0.0)];
+	// CSS's `180deg`, which rounding leaves a hair off vertical.
+	let chat = linear([200.00002, 0.0], [199.99998, 420.0], &fade);
+	let (top, bottom) = ([0.0, 0.0], [0.0, 420.0]);
+	let step = 267.5_f32 / (1.5 * 420.0);
+	let others = [
+		linear(bottom, top, &fade),
+		linear(top, bottom, &[(0.0, 0.4), (0.9, 1.0), (1.0, 0.0)]),
+		linear(top, bottom, &[(step, 1.0), (step, 0.0)]),
+		linear(top, bottom, &[(step, 1.0), (step.next_up(), 0.0)]),
+		linear([0.0, 300.0], [0.0009, 300.1], &[(0.0, 1.0), (1.0, 0.0)]),
+		// Vertical but for a hair, which starting far off to the side adds up.
+		linear([-6e5, 0.0], [-6e5 + 0.0625, 65536.0], &[(300.0 / 65536.0, 1.0), (0.005, 0.0)]),
+	];
+	for (scale, at) in [(1.0, 24.0), (1.25, 24.0), (1.5, 24.0), (1.5, 21.7)] {
+		for antialias in [true, false] {
+			assert!(
+				copies(&chat, scale, at, antialias, 1, 0.0, false),
+				"at {at} x{scale}, {antialias}"
+			);
+			for mask in &others {
+				assert!(
+					!copies(mask, scale, at, antialias, 1, 0.0, false),
+					"{mask:?} at {at} x{scale}"
+				);
+			}
+		}
+	}
+	let short = linear(top, bottom, &[(300.0 / 420.0, 1.0), (301.5 / 420.0, 0.0)]);
+	assert!(copies(&short, 1.0, 24.0, true, 1, 0.0, false), "a ramp over more than a pixel");
+	assert!(!copies(&short, 1.0, 24.0, true, 4, 0.0, false), "under MSAA");
+	assert!(!copies(&short, 1.0, 24.0, true, 4, 0.074, false), "turned under MSAA");
+	assert!(!copies(&short, 1.25, 24.0, false, 1, 0.074, false), "turned");
+	assert!(!copies(&chat, 1.0, 24.0, true, 1, 0.0, true), "cut to a triangle");
+}
+
 /// Eight 128 px tiles in a row, each with a fill and a ring (alternating
 /// pipelines, so every shape is a draw of its own): a change in one tile
 /// issues only that tile's two draws.

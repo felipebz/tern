@@ -697,8 +697,25 @@ impl Canvas {
 	/// clip edge or corner reaches are copied by [`Pipe::CompBlit`], and only
 	/// the strips around them shade the clip chain. A pane's composite covers
 	/// most of the window; walking its rounded clip in every pixel took half
-	/// a frame's GPU time on a Mali-G52.
+	/// a frame's GPU time on a Mali-G52. A mask fading the raster out toward
+	/// its bottom is shaded from the row it starts in ([`Self::mask_seam`]).
 	pub(super) fn push_raster(&mut self, surf: &mut Surf, comp: Comp, tex: Tex) {
+		if let Some(seam) = self.mask_seam(surf, &comp) {
+			let Rect { x, y, w, .. } = comp.quad;
+			let kept = Comp {
+				quad: Rect::new(x, y, w, seam - y),
+				mask: [0.0; 4],
+				params: [comp.params[0], 0.0, comp.params[2], 0.0],
+				extra: [comp.extra[0], comp.extra[1], 0.0, 0.0],
+				..comp
+			};
+			let faded = Comp { quad: Rect::new(x, seam, w, comp.quad.bottom() - seam), ..comp };
+			self.push_raster(surf, kept, tex);
+			if faded.quad.h > 0.0 {
+				self.push_comp(surf, faded, Pipe::Comp(BlendMode::Normal), tex);
+			}
+			return;
+		}
 		let Some(core) = self.blit_core(surf, &comp) else {
 			self.push_comp(surf, comp, Pipe::Comp(BlendMode::Normal), tex);
 			return;
@@ -724,10 +741,56 @@ impl Canvas {
 		surf.add_draw(Pipe::CompBlit, tex, idx..idx + 1, bounds);
 	}
 
-	/// The part of `c`'s source (its local px, on `surf`'s pixel grid) that
-	/// every clip and source edge covers fully, for an unmasked, untransformed
-	/// raster [`Self::narrow_comp`] cannot copy whole. `None` where splitting it
-	/// off would not pay.
+	/// The pixel row (`c`'s local px) down to which a linear mask running
+	/// straight down `c` keeps every pixel as it is. `None` where drawing the
+	/// rows above it apart would not pay or could change a pixel: under MSAA
+	/// or a transform, samples on one side of the seam belong to pixels whose
+	/// mask is read on the other, and the samples of a path clip and a ramp
+	/// within a pixel move with their quad's vertices as a hard stop does.
+	fn mask_seam(&self, surf: &Surf, c: &Comp) -> Option<f32> {
+		#[cfg(test)]
+		if WHOLE_RASTERS.get() {
+			return None;
+		}
+		let shift = c.m.w_axis.truncate().truncate();
+		if c.params[1] != 0.0
+			|| c.params[3] != 1.0
+			|| c.shape != Rect::ZERO
+			|| c.m != Mat4::from_translation(shift.extend(0.0))
+			|| !self.whole_pixels(surf)
+			|| !self.pathless_clip(c.params[2].to_bits())
+		{
+			return None;
+		}
+		let drawn = c.src.intersect(&c.quad);
+		let [x0, y0, x1, y1] = c.mask;
+		let len = y1 - y0;
+		// Rounding leaves CSS's 180deg a hair off vertical: fine while that
+		// moves the ramp by no hundredth of a px across what is drawn.
+		let reach = (drawn.x - x0).abs().max((drawn.right() - x0).abs());
+		let down =
+			len > 0.0 && (len * len).is_finite() && (x1 - x0).abs() * reach * surf.scale <= 0.01 * len;
+		let start = c.extra[2] as usize;
+		let stops = &self.bufs.data[start..start + c.extra[3] as usize];
+		let repeats = stops.first().is_some_and(|stop| stop[2] > 0.5);
+		let steep = stops.windows(2).any(|pair| {
+			pair[1][1] != pair[0][1] && (pair[1][0] - pair[0][0]) * len * surf.scale < 1.0
+		});
+		if !down || repeats || steep {
+			return None;
+		}
+		let [last, ..] = stops.iter().take_while(|stop| stop[1] >= 1.0).last()?;
+		let fade = len.mul_add(*last, y0) + shift.y - surf.origin.y;
+		let row = (fade * surf.scale).floor() / surf.scale + surf.origin.y - shift.y;
+		let seam = row.min(c.quad.bottom());
+		let kept = Vec2::new(drawn.w, seam - drawn.y) * surf.scale;
+		(kept.y > 0.0 && kept.x * kept.y >= MIN_BLIT_CORE).then_some(seam)
+	}
+
+	/// The part of `c`'s source its quad draws (its local px, on `surf`'s pixel
+	/// grid) that every clip and source edge covers fully, for an unmasked,
+	/// untransformed raster [`Self::narrow_comp`] cannot copy whole. `None`
+	/// where splitting it off would not pay.
 	fn blit_core(&self, surf: &Surf, c: &Comp) -> Option<Rect> {
 		#[cfg(test)]
 		if WHOLE_RASTERS.get() {
@@ -741,13 +804,14 @@ impl Canvas {
 			return None;
 		}
 		let shift = c.m.w_axis.truncate().truncate();
-		if c.m != Mat4::from_translation(shift.extend(0.0)) || !c.quad.contains_rect(&c.src) {
+		let drawn = c.src.intersect(&c.quad);
+		if c.m != Mat4::from_translation(shift.extend(0.0)) || drawn.is_empty() {
 			return None;
 		}
 		if self.aligned_quad(surf, c).is_some() {
 			return None;
 		}
-		let bounds = c.src + shift;
+		let bounds = drawn + shift;
 		let (mut lo, mut hi) = (bounds.origin(), bounds.max());
 		let mut clip = c.params[2].to_bits();
 		while clip != NONE {
@@ -773,7 +837,7 @@ impl Canvas {
 		let lo = ((lo - surf.origin) * surf.scale - slack).ceil();
 		let hi = ((hi - surf.origin) * surf.scale + slack).floor();
 		let size = hi - lo;
-		let whole = Vec2::from(c.src.size()) * surf.scale;
+		let whole = Vec2::from(drawn.size()) * surf.scale;
 		if !(size.x >= 1.0 && size.y >= 1.0)
 			|| size.x * size.y < MIN_BLIT_CORE.max(0.5 * whole.x * whole.y)
 		{

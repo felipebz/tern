@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Changed
+
+#### omp & agent chats
+
+- Scrolling a chat uses less GPU, most of all in large windows
+
 ## 1.0.4
 
 ### Added
